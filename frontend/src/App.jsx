@@ -1,565 +1,433 @@
-import React, { useState, useRef, useEffect } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import { 
-  Brain, 
-  CloudUpload, 
-  FileText, 
-  Trash2, 
-  Send, 
-  Sparkles, 
-  GraduationCap, 
-  Bot, 
-  User, 
-  Bookmark, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Info, 
-  Menu, 
-  X,
-  FileCheck
-} from 'lucide-react';
+import React, { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  BookOpen, MessageCircle, FileText, UploadCloud, Trash2, Send,
+  Sparkles, GraduationCap, User, X, Search, ChevronRight,
+  CheckCircle2, AlertTriangle, Info, Menu, Database, PanelRightClose,
+  ExternalLink, Leaf, MoreHorizontal, ShieldCheck, ShieldAlert
+} from "lucide-react";
+import "katex/dist/katex.min.css";
+import "./App.css";
+import { useRagChat } from "./hooks/useRagChat";
+
+const API = "http://localhost:4444";
+
+const welcomeMessage = {
+  id: "welcome",
+  sender: "assistant",
+  text: "Hello! I'm your document assistant. Upload your notes, then ask questions to explore what's inside. I'll show the sources behind each answer so you can check the original context.",
+  citations: [],
+};
+
+function formatFileSize(bytes = 0) {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 3);
+  return `${(bytes / 1024 ** index).toFixed(1)} ${units[index]}`;
+}
+
+function FileGlyph({ name = "" }) {
+  const ext = name.split(".").pop()?.toLowerCase();
+  const glyph = ext === "pdf" ? "PDF" : ext === "docx" || ext === "doc" ? "DOC" : ext === "md" ? "MD" : "TXT";
+  return <span className={`file-glyph file-glyph-${glyph.toLowerCase()}`}>{glyph}</span>;
+}
+
+// ─── Inline citation badge parser ────────────────────────────────────────────
+// Splits text on [N] patterns and renders clickable badges linked to sources
+function renderCitationBadges(text, citations, onBadgeClick) {
+  if (typeof text !== 'string') return text;
+  const parts = text.split(/(\[\d+\])/g);
+  return parts.map((part, i) => {
+    const match = part.match(/^\[(\d+)\]$/);
+    if (match) {
+      const num = parseInt(match[1], 10);
+      const src = citations?.find(c => c.id === num);
+      return (
+        <button
+          key={i}
+          className="inline-citation-badge"
+          title={src ? `${src.filename} · p.${src.page}` : `Source ${num}`}
+          onClick={(e) => { e.stopPropagation(); if (src) onBadgeClick(src); }}
+        >
+          {num}
+        </button>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
+
+// ─── Groundedness indicator chip ─────────────────────────────────────────────
+function GroundednessIndicator({ groundedness }) {
+  if (!groundedness || groundedness.score < 0) return null;
+  const isGrounded = groundedness.grounded;
+  const pct = Math.round((groundedness.score || 0) * 100);
+  return (
+    <div className={`groundedness-chip ${isGrounded ? "grounded-ok" : "grounded-warn"}`}>
+      {isGrounded ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+      <span>{isGrounded ? "Grounded" : "Weak grounding"} · {pct}%</span>
+      {groundedness.explanation && <small title={groundedness.explanation}>{groundedness.explanation}</small>}
+    </div>
+  );
+}
 
 export default function App() {
-  // State management
   const [documents, setDocuments] = useState([]);
+  const [userId, setUserId] = useState(() => {
+    let id = localStorage.getItem('rag_user_id');
+    if (!id) {
+      id = crypto.randomUUID();
+      localStorage.setItem('rag_user_id', id);
+    }
+    return id;
+  });
+
+  // Pull streaming chat state and handlers from our custom hook
+  const { messages, setMessages, isGenerating, askQuestion, clearChat } = useRagChat();
+
+  const [inputQuery, setInputQuery] = useState("");
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [uploadStatusText, setUploadStatusText] = useState('');
-  
-  const [messages, setMessages] = useState(()=>{
-    const savedMessages = localStorage.getItem('chat_history');
-    if(savedMessages){
-      try{
-        return JSON.parse(savedMessages);
-      }catch(error){
-        console.log(error);
-      }
-    }
-    return [
-      {
-      id: 1,
-      sender: 'assistant',
-      text: "Hello! I am your RAG Document Assistant built with React. Upload your PDF notes or documents on the sidebar, and I will chunk, embed, and store them securely in MongoDB Atlas. Once ready, ask me anything or request detailed explanations based exclusively on your materials!",
-      citations: []
-    }
-    ]
-  });
-  
-  const [inputQuery, setInputQuery] = useState('');
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [uploadStatusText, setUploadStatusText] = useState("Preparing upload");
+  const [activeSourcePreview, setActiveSourcePreview] = useState(null);
+  const [toast, setToast] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [docSearch, setDocSearch] = useState("");
+  const [activeTab, setActiveTab] = useState("documents");
   
   const chatScrollRef = useRef(null);
-
-  useEffect(()=>{
-    localStorage.setItem('chat_history',JSON.stringify(messages));
-  },[messages])
+  const fileInputRef = useRef(null);
+  const toastTimer = useRef(null);
 
   useEffect(() => {
-  async function fetchIndexedDocuments() {
-    try {
-      const response = await fetch('http://localhost:4444/api/documents');
-      const data = await response.json();
-      if (data.success) {
-        const formattedDocs = data.filenames.map((name, index) => ({
-          id: index,
-          name: name,
-          size: 'Indexed File',
-          chunks: 'Stored in DB'
-        }));
-        setDocuments(formattedDocs);
-      }
-    } catch (error) {
-      console.error('Could not fetch documents from server', error);
-    }
-  }
-  fetchIndexedDocuments();
-}, []);
+    localStorage.setItem("chat_history", JSON.stringify(messages));
+  }, [messages]);
 
-  // Auto-scroll chat to bottom
+  useEffect(() => {
+    let cancelled = false;
+    async function fetchDocuments() {
+      try {
+        const response = await fetch(`${API}/api/documents?userId=${userId}`);
+        const data = await response.json();
+        if (!cancelled && data.success) {
+          setDocuments((data.filenames || []).map((name, index) => ({
+            id: `${name}-${index}`, name, size: "Indexed", chunks: "Stored in DB"
+          })));
+        }
+      } catch (error) {
+        console.error("Could not fetch documents from server", error);
+      }
+    }
+    fetchDocuments();
+    return () => { cancelled = true; };
+  }, [userId]);
+
   useEffect(() => {
     if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+      chatScrollRef.current.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" });
     }
   }, [messages, isGenerating]);
 
-  // Toast notification helper
-  const triggerToast = (message, type = 'success') => {
-    setToast({ show: true, message, type });
-    setTimeout(() => {
-      setToast(prev => ({ ...prev, show: false }));
-    }, 3500);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
+
+  const notify = (message, type = "success") => {
+    clearTimeout(toastTimer.current);
+    setToast({ message, type });
+    toastTimer.current = setTimeout(() => setToast(null), 3200);
   };
 
   const handleFileUpload = async (file) => {
-    if (isUploading) return;
-    setIsUploading(true);
-    setUploadProgress(20);
-    setUploadStatusText("Uploading and extracting text...");
+    if (!file || isUploading) return;
+    const allowed = /\.(pdf|txt|docx|md)$/i.test(file.name);
+    if (!allowed) return notify("Please choose a PDF, TXT, DOCX, or Markdown file.", "error");
+    if (file.size > 25 * 1024 * 1024) return notify("This file is larger than 25 MB.", "error");
 
+    setIsUploading(true);
+    setUploadProgress(12);
+    setUploadStatusText("Uploading document…");
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append("file", file);
+    formData.append("userId", userId);
 
     try {
-      const response = await fetch('http://localhost:4444/api/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      setUploadProgress(75);
-      setUploadStatusText("Generating embeddings & storing in MongoDB...");
-
+      const response = await fetch(`${API}/api/upload`, { method: "POST", body: formData });
+      setUploadProgress(72);
+      setUploadStatusText("Indexing and storing chunks…");
       const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to upload file');
-      }
+      if (!response.ok) throw new Error(data.error || "Upload failed");
 
       setUploadProgress(100);
-      
+      setDocuments((prev) => [
+        { id: `${file.name}-${Date.now()}`, name: file.name, size: formatFileSize(file.size), chunks: "Indexed" },
+        ...prev.filter((doc) => doc.name !== file.name),
+      ]);
+      notify(`"${file.name}" is ready to use.`);
+    } catch (error) {
+      console.error("Upload error:", error);
+      notify(error.message || "Could not upload file.", "error");
+    } finally {
       setTimeout(() => {
         setIsUploading(false);
-        const newDoc = {
-          id: Date.now(),
-          name: file.name,
-          size: formatFileSize(file.size),
-          chunks: 'Indexed'
-        };
-        setDocuments(prev => [newDoc, ...prev]);
-        triggerToast(`Successfully stored "${file.name}" in database!`, 'success');
-      }, 500);
-
-    } catch (error) {
-      console.error('Upload Error:', error);
-      setIsUploading(false);
-      triggerToast(error.message || 'Error uploading file', 'error');
+        setUploadProgress(0);
+      }, 450);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
-  const formatFileSize = (bytes) => {
-    if (bytes === 0) return '0 Bytes';
-    const k = 1024;
-    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  const removeDocument = async (id, filename) => {
+    try {
+      const response = await fetch(`${API}/api/documents/${encodeURIComponent(filename)}?userId=${userId}`, { method: "DELETE" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not delete document");
+      setDocuments((prev) => prev.filter((doc) => doc.id !== id));
+      notify("Document removed from your indexed sources.", "info");
+    } catch (error) {
+      notify(error.message || "Could not remove document.", "error");
+    }
   };
 
-  const removeDocument = async(id , filename) => {
-    const response = await fetch(`http://localhost:4444/api/documents/${encodeURIComponent(filename)}`,{
-      method:'DELETE'
-    });
-    const data = await response.json();
-    if (!response.ok) {
-        throw new Error(data.error || 'Failed to delete document from server');
-      }
-    setDocuments(prev => prev.filter(d => d.id !== id));
-    triggerToast('Document removed from vector store.', 'info');
-  };
-
-  const handleUserSubmit = (e) => {
-    e.preventDefault();
-    if (!inputQuery.trim() || isGenerating) return;
-
+  const handleUserSubmit = (event) => {
+    event?.preventDefault();
+    const question = inputQuery.trim();
+    if (!question || isGenerating) return;
     if (documents.length === 0) {
-      triggerToast('Please upload at least one document first to provide RAG context!', 'error');
+      notify("Add a document first so I have something to search.", "error");
       return;
     }
-
-    const userText = inputQuery.trim();
-    setInputQuery('');
-
-    // Append user message
-    const userMsgId = Date.now();
-    setMessages(prev => [...prev, { id: userMsgId, sender: 'user', text: userText, citations: [] }]);
-
-    // Trigger assistant response with simulated SSE stream
-    triggerAssistantStreamResponse(userText);
+    setInputQuery("");
+    askQuestion(question, userId);
   };
 
-  const triggerAssistantStreamResponse = async (query) => {
-    setIsGenerating(true);
-    const assistantMsgId = Date.now() + 1;
-
-    setMessages(prev => [
-      ...prev, 
-      { id: assistantMsgId, sender: 'assistant', text: '', citations: [] }
-    ]);
-
-    try {
-      const response = await fetch('http://localhost:4444/api/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: query }),
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to generate response from backend');
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let accumulatedAnswer = '';
-      let accumulatedCitations = [];
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n\n');
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const jsonStr = line.replace('data: ', '').trim();
-            if (jsonStr === '[DONE]') break;
-
-            try {
-              const parsed = JSON.parse(jsonStr);
-
-              // Capture citations if metadata packet arrives
-              if (parsed.type === 'metadata' && parsed.citations) {
-                accumulatedCitations = parsed.citations.map(c => `${c} (MongoDB Vector Search Match)`);
-              }
-
-              // Capture text tokens
-              if (parsed.type === 'text' || parsed.text) {
-                accumulatedAnswer += (parsed.text || '');
-              }
-
-              // Live update of message state
-              setMessages(prev => prev.map(msg => {
-                if (msg.id === assistantMsgId) {
-                  return { 
-                    ...msg, 
-                    text: accumulatedAnswer, 
-                    citations: accumulatedCitations.length > 0 ? accumulatedCitations : msg.citations 
-                  };
-                }
-                return msg;
-              }));
-            } catch (e) {
-              // Ignore partial JSON chunks during streaming
-            }
-          }
-        }
-      }
-
-    } catch (error) {
-      console.error('Chat Stream Error:', error);
-      setMessages(prev => prev.map(msg => {
-        if (msg.id === assistantMsgId) {
-          return { ...msg, text: '⚠️ Error: Failed to connect to the backend server.' };
-        }
-        return msg;
-      }));
-    } finally {
-      setIsGenerating(false);
-    }
+  const handleClearChat = () => {
+    clearChat(welcomeMessage);
+    notify("Conversation cleared.", "info");
   };
 
-  const generateMockRAGResponse = (query) => {
-    const q = query.toLowerCase();
-    if (q.includes('summarize') || q.includes('summary')) {
-      return "Based on your uploaded documents, the core concepts revolve around structured RAG (Retrieval-Augmented Generation) pipelines. The texts outline text extraction, semantic chunking strategies with overlap preservation, vector embedding generation, and high-performance similarity querying using MongoDB Atlas Vector Search.";
-    } else if (q.includes('beginner') || q.includes('explain')) {
-      return "Think of a RAG system like an open-book exam for an AI. Instead of relying solely on what the AI memorized beforehand, RAG first searches your specific documents for the exact paragraphs relevant to your question, feeds those paragraphs to the AI as context, and asks it to formulate an accurate answer.";
-    } else {
-      return `Based on the relevant text chunks retrieved from your uploaded documents, here is the detailed answer to your query: "${query}". The indexed vector database indicates clear alignment with your notes, emphasizing structured data storage, context retrieval, and token streaming via Server-Sent Events.`;
-    }
-  };
-
-  const clearChat = () => {
-    const iniMsg = [
-      {
-      id: Date.now(),
-      sender: 'assistant',
-      text: "Hello! I am your RAG Document Assistant built with React. Upload your PDF notes or documents on the sidebar, and I will chunk, embed, and store them securely in MongoDB Atlas. Once ready, ask me anything or request detailed explanations based exclusively on your materials!",
-      citations: []
-    }
-    ];
-    setMessages(iniMsg);
-    localStorage.removeItem('chat_history');
-    triggerToast('Chat history cleared.', 'info');
-  };
+  const filteredDocuments = documents.filter((doc) => doc.name.toLowerCase().includes(docSearch.toLowerCase()));
 
   return (
-    <div className="flex h-screen w-screen bg-slate-950 text-slate-100 font-sans antialiased overflow-hidden">
+    <div className="app-shell">
+      <div className="ambient ambient-one" />
+      <div className="ambient ambient-two" />
 
-      {/* Sidebar for Document Management & Upload */}
-      <aside className={`w-80 bg-slate-900 border-r border-slate-800 flex flex-col justify-between transition-all duration-300 z-30 md:relative absolute inset-y-0 left-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
-        
-        {/* Sidebar Header */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <div className="h-10 w-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-500 flex items-center justify-center shadow-lg shadow-indigo-500/20">
-              <Brain className="w-5 h-5 text-white" />
-            </div>
-            <div>
-              <h1 className="font-bold text-base tracking-tight text-white">DocMind AI</h1>
-              <p className="text-xs text-slate-400">RAG Knowledge Hub</p>
-            </div>
-          </div>
-          <button onClick={() => setSidebarOpen(false)} className="md:hidden text-slate-400 hover:text-white p-2">
-            <X className="w-5 h-5" />
-          </button>
+      <AnimatePresence>
+        {sidebarOpen && <motion.button className="mobile-scrim" aria-label="Close navigation" onClick={() => setSidebarOpen(false)} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} />}
+      </AnimatePresence>
+
+      <aside className={`left-sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
+        <div className="brand-row">
+          <div className="brand-mark"><BookOpen size={19} /></div>
+          <div><div className="brand-name">DocMind <span>AI</span></div><div className="brand-subtitle">Your knowledge space</div></div>
+          <button className="icon-button mobile-only" onClick={() => setSidebarOpen(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
 
-        {/* Upload Box & Active Files Section */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-6">
-          
-          {/* Upload Dropzone */}
-          <div className="space-y-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">Add Documents</label>
-            <div 
-              className="border-2 border-dashed border-slate-700 hover:border-indigo-500 rounded-xl p-5 text-center cursor-pointer transition-all duration-200 bg-slate-950/40 hover:bg-slate-800/40 group relative overflow-hidden"
-              onClick={() => document.getElementById('fileInput').click()}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (e.dataTransfer.files?.[0]) handleFileUpload(e.dataTransfer.files[0]);
-              }}
-            >
-              <input 
-                type="file" 
-                id="fileInput" 
-                className="hidden" 
-                accept=".pdf,.txt,.docx,.md" 
-                onChange={(e) => {
-                  if (e.target.files?.[0]) handleFileUpload(e.target.files[0]);
-                }} 
-              />
-              <div className="space-y-2 pointer-events-none">
-                <div className="mx-auto w-12 h-12 rounded-full bg-indigo-500/10 flex items-center justify-center group-hover:scale-110 transition-transform duration-200 text-indigo-400">
-                  <CloudUpload className="w-6 h-6" />
-                </div>
-                <div className="text-sm">
-                  <span className="font-medium text-indigo-400">Click to upload</span> or drag and drop
-                </div>
-                <p className="text-xs text-slate-500">PDF, TXT, DOCX up to 25MB</p>
-              </div>
-            </div>
+        <nav className="primary-nav" aria-label="Main navigation">
+          <button className="nav-item nav-active"><MessageCircle size={17} /><span>Chat</span><span className="nav-key">⌘ 1</span></button>
+        </nav>
+
+        <div className="sidebar-section-title"><span>YOUR WORKSPACE</span><span className="tiny-dot" /></div>
+        <button className="upload-card" onClick={() => fileInputRef.current?.click()} onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); handleFileUpload(e.dataTransfer.files?.[0]); }}>
+          <div className="upload-icon"><UploadCloud size={21} /></div>
+          <strong>{isUploading ? "Adding your document…" : "Add documents"}</strong>
+          <span>Drop a file here or browse</span>
+          <small>PDF, DOCX, TXT, MD · up to 25 MB</small>
+          <span className="browse-button">Browse files <ChevronRight size={14} /></span>
+        </button>
+        <input ref={fileInputRef} type="file" accept=".pdf,.txt,.docx,.md" hidden onChange={(e) => handleFileUpload(e.target.files?.[0])} />
+
+        {isUploading && (
+          <div className="upload-progress-card">
+            <div className="progress-heading"><span>{uploadStatusText}</span><b>{uploadProgress}%</b></div>
+            <div className="progress-track"><motion.div className="progress-fill" animate={{ width: `${uploadProgress}%` }} /></div>
           </div>
+        )}
 
-          {/* Loading State Indicator */}
-          {isUploading && (
-            <div className="bg-slate-800/80 border border-indigo-500/30 rounded-xl p-4 space-y-3 shadow-md backdrop-blur-sm animate-pulse">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <div className="w-4 h-4 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin"></div>
-                  <span className="text-xs font-medium text-indigo-300">{uploadStatusText}</span>
-                </div>
-                <span className="text-xs font-bold text-indigo-400">{uploadProgress}%</span>
-              </div>
-              <div className="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden">
-                <div className="bg-indigo-500 h-1.5 rounded-full transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div>
-              </div>
-              <p className="text-[11px] text-slate-400 italic">Extracting embeddings & storing in MongoDB...</p>
-            </div>
-          )}
-
-          {/* Uploaded Documents List */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Uploaded Sources</span>
-              <span className="text-xs bg-slate-800 text-slate-300 px-2 py-0.5 rounded-full">{documents.length} files</span>
-            </div>
-            <div className="space-y-2">
-              {documents.length === 0 ? (
-                <div className="text-xs text-slate-500 text-center py-6 border border-slate-800/50 rounded-xl bg-slate-950/20">
-                  No documents uploaded yet. Add notes to start chatting!
-                </div>
-              ) : (
-                documents.map(doc => (
-                  <div key={doc.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs group hover:border-slate-700 transition">
-                    <div className="flex items-center space-x-2.5 overflow-hidden">
-                      <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center flex-shrink-0">
-                        <FileCheck className="w-4 h-4" />
-                      </div>
-                      <div className="truncate">
-                        <p className="font-medium text-slate-200 truncate">{doc.name}</p>
-                        <p className="text-[10px] text-slate-400">{doc.size} • {doc.chunks} chunks indexed</p>
-                      </div>
-                    </div>
-                    <button onClick={() => removeDocument(doc.id , doc.name)} className="text-slate-500 hover:text-red-400 p-1 opacity-0 group-hover:opacity-100 transition">
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
+        <div id="document-library" className="documents-heading">
+          <div><span className="sidebar-section-title-inline">YOUR SOURCES</span><span className="doc-count">{documents.length}</span></div>
+          <button className="icon-button subtle" onClick={() => fileInputRef.current?.click()} title="Add document"><UploadCloud size={15} /></button>
+        </div>
+        <div className="document-list">
+          {documents.length === 0 ? (
+            <div className="empty-docs"><FileText size={22} /><p>Your library is empty.</p><span>Add notes to start exploring.</span></div>
+          ) : documents.map((doc) => (
+            <motion.div layout key={doc.id} className="document-row" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: -10 }}>
+              <FileGlyph name={doc.name} />
+              <div className="document-meta"><strong title={doc.name}>{doc.name}</strong><span>{doc.size} <i>·</i> {doc.chunks}</span></div>
+              <button className="icon-button delete-doc" onClick={() => removeDocument(doc.id, doc.name)} aria-label={`Remove ${doc.name}`} title="Remove document"><Trash2 size={14} /></button>
+            </motion.div>
+          ))}
         </div>
 
-        {/* Sidebar Footer */}
-        <div className="p-4 border-t border-slate-800 text-xs text-slate-500 flex items-center justify-between">
-          <span>MongoDB Vector DB Active</span>
-          <span className="flex items-center space-x-1 text-emerald-400 font-medium">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>Ready</span>
-          </span>
+        <div className="sidebar-bottom">
+          <div className="db-status"><span className="status-pulse" /><div><strong>Vector store</strong><small>MongoDB Atlas</small></div><span className="ready-pill">Ready</span></div>
+          <div className="sidebar-footnote"><Leaf size={13} /> A quieter place to think.</div>
         </div>
       </aside>
 
-      {/* Main Chat Area */}
-      <main className="flex-1 flex flex-col h-full bg-slate-950 relative overflow-hidden">
-        
-        {/* Top Navigation Bar */}
-        <header className="h-16 border-b border-slate-800 bg-slate-900/50 backdrop-blur-md px-6 flex items-center justify-between z-10">
-          <div className="flex items-center space-x-3">
-            <button onClick={() => setSidebarOpen(true)} className="md:hidden text-slate-400 hover:text-white p-1 rounded-lg">
-              <Menu className="w-5 h-5" />
-            </button>
-            <div>
-              <h2 className="font-semibold text-sm text-slate-200 flex items-center space-x-2">
-                <span>Knowledge Assistant</span>
-                <span className="text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 px-2 py-0.5 rounded-full font-normal">RAG Context Enabled</span>
-              </h2>
-              <p className="text-xs text-slate-400">Ask questions or request explanations from your stored docs</p>
-            </div>
+      <main className="chat-workspace">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button className="icon-button mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open menu"><Menu size={19} /></button>
+            <div><div className="eyebrow">DOCUMENT WORKSPACE <span> / </span> CHAT</div><h1>Research desk</h1></div>
           </div>
-
-          <button onClick={clearChat} title="Clear Chat History" className="text-slate-400 hover:text-white text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 px-3 py-2 rounded-xl transition flex items-center space-x-1.5">
-            <Trash2 className="w-3.5 h-3.5 text-slate-500" />
-            <span className="hidden sm:inline">Clear Chat</span>
-          </button>
+          <div className="topbar-actions">
+            <div className="context-pill"><span className="status-pulse" /> Sources connected</div>
+            <button className="secondary-button" onClick={handleClearChat}><Trash2 size={14} /><span>Clear chat</span></button>
+            <button className="icon-button panel-toggle" onClick={() => setRightPanelOpen((open) => !open)} title={rightPanelOpen ? "Hide details panel" : "Show details panel"}><PanelRightClose size={17} /></button>
+          </div>
         </header>
 
-        {/* Chat Message Scrollable Container */}
-        <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6">
-          
-          {messages.map((msg) => {
-            const isUser = msg.sender === 'user';
+        <section className="welcome-banner">
+          <div className="welcome-copy">
+            <span className="welcome-kicker">A LITTLE CLARITY, ONE QUESTION AT A TIME</span>
+            <h2>Good to have you here.</h2>
+            <p>Ask thoughtful questions. Find the details that matter in your documents.</p>
+          </div>
+          <div className="banner-illustration" aria-hidden="true"><div className="banner-sun" /><div className="banner-hill hill-back" /><div className="banner-hill hill-front" /><div className="banner-line" /></div>
+        </section>
+
+        <div className="chat-scroll" ref={chatScrollRef}>
+          {messages.map((msg, index) => {
+            const isUser = msg.sender === "user";
             return (
-              <div key={msg.id} className={`flex items-start space-x-3 max-w-3xl ${isUser ? 'ml-auto flex-row-reverse space-x-reverse' : ''}`}>
-                <div className={`w-8 h-8 rounded-xl ${isUser ? 'bg-violet-600' : 'bg-indigo-600'} flex-shrink-0 flex items-center justify-center text-white shadow-md`}>
-                  {isUser ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
-                </div>
-                <div className="space-y-1.5 flex-1 overflow-hidden">
-                  <div className={`${isUser ? 'bg-violet-600/25 border-violet-500/30 text-slate-100 rounded-tr-sm' : 'bg-slate-900 border-slate-800 text-slate-200 rounded-tl-sm'} border rounded-2xl p-4 text-sm shadow-sm leading-relaxed overflow-x-auto`}>
-  {isUser ? (
-    <div className="whitespace-pre-wrap">{msg.text}</div>
-  ) : (
-    <ReactMarkdown 
-      remarkPlugins={[remarkGfm, remarkMath]} 
-      rehypePlugins={[rehypeKatex]}
-      components={{
-  h3: ({node, ...props}) => <h3 className="text-indigo-400 font-bold text-base mt-4 mb-2 first:mt-0" {...props} />,
-  h4: ({node, ...props}) => <h4 className="text-slate-100 font-semibold text-sm mt-3 mb-1" {...props} />,
-  p: ({node, ...props}) => <p className="mb-2 last:mb-0" {...props} />,
-  ul: ({node, ...props}) => <ul className="list-disc list-inside space-y-1.5 my-2 text-slate-300" {...props} />,
-  ol: ({node, ...props}) => <ol className="list-decimal list-inside space-y-1.5 my-2 text-slate-300" {...props} />,
-  li: ({node, ...props}) => <li className="text-slate-300" {...props} />,
-  strong: ({node, ...props}) => <strong className="text-slate-100 font-semibold" {...props} />,
-  blockquote: ({node, ...props}) => <blockquote className="border-l-2 border-indigo-500 pl-3 my-2 text-slate-400 italic" {...props} />,
-  table: ({node, ...props}) => <div className="overflow-x-auto my-3"><table className="w-full text-left border-collapse text-xs" {...props} /></div>,
-  th: ({node, ...props}) => <th className="bg-slate-950 px-3 py-2 border border-slate-800 text-slate-200 font-semibold" {...props} />,
-  td: ({node, ...props}) => <td className="px-3 py-2 border border-slate-800 text-slate-300" {...props} />,
-  hr: ({node, ...props}) => <hr className="border-slate-800 my-4" {...props} />,
-  code: ({node, inline, ...props}) => 
-    inline ? 
-      <code className="bg-slate-950 px-1.5 py-0.5 rounded text-indigo-300 font-mono text-xs" {...props} /> :
-      <code className="block bg-slate-950 p-3 rounded-xl font-mono text-xs text-indigo-300 overflow-x-auto my-2" {...props} />
-}}
-    >
-      {msg.text}
-    </ReactMarkdown>
-  )}
-  {isGenerating && !isUser && msg === messages[messages.length - 1] && (
-    <span className="inline-block w-1.5 h-3.5 bg-indigo-500 ml-1 animate-pulse align-middle"></span>
-  )}
-</div>
-                  
-                  {msg.citations && msg.citations.length > 0 && (
-                    <div className="mt-2 pt-2 border-t border-slate-800 flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span className="text-slate-400 font-medium flex items-center"><Bookmark className="w-3 h-3 mr-1" />Sources:</span>
-                      {msg.citations.map((c, i) => (
-                        <span key={i} className="bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 px-2 py-0.5 rounded-md font-mono">{c}</span>
-                      ))}
+              <motion.article key={msg.id} className={`message-row ${isUser ? "message-user" : "message-assistant"}`} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.24, ease: "easeOut" }}>
+                <div className={`avatar ${isUser ? "avatar-user" : "avatar-assistant"}`}>{isUser ? <User size={16} /> : <BookOpen size={16} />}</div>
+                <div className="message-content">
+                  <div className="message-author">{isUser ? "You" : "DocMind"} <span>{isUser ? "YOUR QUESTION" : "RESPONSE"}</span></div>
+                  <div className={`message-bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
+                    {isUser ? <p className="user-text">{msg.text}</p> : (
+                      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={{
+                        h1: ({ ...props }) => <h1 className="md-heading" {...props} />,
+                        h2: ({ ...props }) => <h2 className="md-heading" {...props} />,
+                        h3: ({ ...props }) => <h3 className="md-heading" {...props} />,
+                        ul: ({ ...props }) => <ul className="md-list" {...props} />,
+                        ol: ({ ...props }) => <ol className="md-list ordered" {...props} />,
+                        blockquote: ({ ...props }) => <blockquote className="md-quote" {...props} />,
+                        table: ({ ...props }) => <div className="table-scroll"><table className="md-table" {...props} /></div>,
+                        th: ({ ...props }) => <th className="md-th" {...props} />,
+                        td: ({ ...props }) => <td className="md-td" {...props} />,
+                        code: ({ inline, className, children, ...props }) => inline
+                          ? <code className="md-inline-code" {...props}>{children}</code>
+                          : <code className="md-code" {...props}>{children}</code>,
+                        // Inline [N] citation badge parser — intercepts text nodes inside <p>
+                        p: ({ children, ...props }) => (
+                          <p className="md-paragraph" {...props}>
+                            {React.Children.map(children, child =>
+                              typeof child === 'string'
+                                ? renderCitationBadges(child, msg.citations, setActiveSourcePreview)
+                                : child
+                            )}
+                          </p>
+                        ),
+                        // Also intercept <li> for citations inside lists
+                        li: ({ children, ...props }) => (
+                          <li {...props}>
+                            {React.Children.map(children, child =>
+                              typeof child === 'string'
+                                ? renderCitationBadges(child, msg.citations, setActiveSourcePreview)
+                                : child
+                            )}
+                          </li>
+                        ),
+                      }}>{msg.text || (isGenerating && index === messages.length - 1 ? "Thinking through your sources…" : "")}</ReactMarkdown>
+                    )}
+                    {!isUser && isGenerating && index === messages.length - 1 && <span className="typing-indicator"><i /><i /><i /></span>}
+                  </div>
+                  {/* Citation source chips */}
+                  {!!msg.citations?.length && (
+                    <div className="citation-area">
+                      <div className="citation-label"><BookOpen size={13} /> SOURCES USED</div>
+                      <div className="citation-list">
+                        {msg.citations.map((src, i) => (
+                          <button className="citation-chip" key={`${src.id ?? i}-${src.filename}`} onClick={() => { setActiveSourcePreview(src); setActiveTab("preview"); }}>
+                            <span className="citation-number">{src.id ?? i + 1}</span><span>{src.filename || "Source document"}{src.page ? ` · p. ${src.page}` : ""}</span><ExternalLink size={11} />
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
+                  {/* Groundedness verification indicator */}
+                  {!isUser && msg.groundedness && <GroundednessIndicator groundedness={msg.groundedness} />}
                 </div>
-              </div>
+              </motion.article>
             );
           })}
 
-          {/* Quick Preset Prompt Buttons at start */}
           {messages.length === 1 && (
-            <div className="flex flex-wrap gap-2 pl-11 pt-2">
-              <button 
-                onClick={() => setInputQuery('Summarize the main points of my uploaded documents.')} 
-                className="text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 px-3 py-1.5 rounded-xl transition flex items-center space-x-1.5"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Summarize documents</span>
-              </button>
-              <button 
-                onClick={() => setInputQuery('Explain key technical concepts like I am a beginner.')} 
-                className="text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 px-3 py-1.5 rounded-xl transition flex items-center space-x-1.5"
-              >
-                <GraduationCap className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Explain like a beginner</span>
-              </button>
+            <div className="suggestion-section">
+              <div className="suggestion-label">A PLACE TO START</div>
+              <div className="suggestion-grid">
+                <button className="suggestion-card" onClick={() => setInputQuery("Summarize the main points of my uploaded documents.")}><span className="suggestion-icon icon-lilac"><Sparkles size={17} /></span><span><strong>Summarize my documents</strong><small>Get the main ideas at a glance</small></span><ChevronRight size={16} /></button>
+                <button className="suggestion-card" onClick={() => setInputQuery("Explain the key technical concepts like I am a beginner.")}><span className="suggestion-icon icon-sage"><GraduationCap size={18} /></span><span><strong>Explain a concept</strong><small>Make a tricky topic feel simple</small></span><ChevronRight size={16} /></button>
+              </div>
             </div>
           )}
-
         </div>
 
-        {/* Chat Input Footer Bar */}
-        <div className="p-4 md:p-6 border-t border-slate-800 bg-slate-900/40 backdrop-blur-md">
-          <div className="max-w-4xl mx-auto">
-            <form onSubmit={handleUserSubmit} className="relative flex items-center">
-              <textarea 
-                rows="1" 
-                value={inputQuery}
-                onChange={(e) => setInputQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    handleUserSubmit(e);
-                  }
-                }}
-                placeholder="Ask a question or request an explanation from your notes..." 
-                className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-2xl pl-4 pr-16 py-3.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 resize-none max-h-32 shadow-inner"
-              />
-              
-              <div className="absolute right-2.5 flex items-center space-x-1.5">
-                <button 
-                  type="submit" 
-                  disabled={isGenerating || !inputQuery.trim()} 
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white w-9 h-9 rounded-xl flex items-center justify-center transition shadow-lg shadow-indigo-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </form>
-            <div className="flex items-center justify-between mt-2 px-1 text-[11px] text-slate-500">
-              <span>Tip: Press Shift + Enter for new line</span>
-              <span>Powered by Vector Search & Server-Sent Events</span>
-            </div>
-          </div>
-        </div>
-
+        <footer className="composer-wrap">
+          <form className="composer" onSubmit={handleUserSubmit}>
+            <div className="composer-topline"><span><span className="composer-dot" /> ASK YOUR DOCUMENTS</span><span>SHIFT + ENTER FOR A NEW LINE</span></div>
+            <textarea value={inputQuery} onChange={(e) => setInputQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleUserSubmit(e); } }} placeholder="What would you like to understand?" rows={2} />
+            <div className="composer-bottom"><span className="composer-hint"><Database size={13} /> Answers grounded in your indexed sources</span><button className="send-button" type="submit" disabled={isGenerating || !inputQuery.trim()}><span>{isGenerating ? "Working…" : "Ask question"}</span><Send size={15} /></button></div>
+          </form>
+          <div className="footer-note">Your documents stay at the center of the conversation.</div>
+        </footer>
       </main>
 
-      {/* Notification Toast Element */}
-      {toast.show && (
-        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 border border-slate-800 px-4 py-3 rounded-2xl shadow-xl flex items-center space-x-3 text-sm animate-bounce">
-          <div className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
-            toast.type === 'success' ? 'bg-emerald-500/20 text-emerald-400' : 
-            toast.type === 'error' ? 'bg-red-500/20 text-red-400' : 'bg-indigo-500/20 text-indigo-400'
-          }`}>
-            {toast.type === 'success' ? <CheckCircle2 className="w-3.5 h-3.5" /> : 
-             toast.type === 'error' ? <AlertTriangle className="w-3.5 h-3.5" /> : <Info className="w-3.5 h-3.5" />}
-          </div>
-          <span className="text-slate-200">{toast.message}</span>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {rightPanelOpen && (
+          <motion.aside className="right-panel" initial={{ opacity: 0, x: 18, width: 0 }} animate={{ opacity: 1, x: 0, width: 304 }} exit={{ opacity: 0, x: 18, width: 0 }} transition={{ duration: 0.22, ease: "easeOut" }}>
+            <div className="right-panel-header"><div><span className="eyebrow">LIBRARY</span><h2>Your sources</h2></div><button className="icon-button" onClick={() => setRightPanelOpen(false)} aria-label="Hide sources panel"><X size={17} /></button></div>
+            <div className="panel-tabs"><button className={activeTab === "documents" ? "tab-active" : ""} onClick={() => setActiveTab("documents")}>Documents <span>{documents.length}</span></button><button className={activeTab === "preview" ? "tab-active" : ""} onClick={() => setActiveTab("preview")}>Source preview</button></div>
+            {activeTab === "documents" ? (
+              <>
+                <label className="doc-search"><Search size={15} /><input value={docSearch} onChange={(e) => setDocSearch(e.target.value)} placeholder="Search your library" /></label>
+                <div className="right-doc-list">
+                  {filteredDocuments.length ? filteredDocuments.map((doc) => (
+                    <button key={doc.id} className="right-doc-row" onClick={() => { setActiveSourcePreview({ filename: doc.name, page: "—", snippet: "Choose a citation from an answer to inspect the retrieved text for this document." }); setActiveTab("preview"); }}>
+                      <FileGlyph name={doc.name} /><span className="right-doc-meta"><strong>{doc.name}</strong><small>{doc.size} <i>·</i> {doc.chunks}</small></span><ChevronRight size={15} />
+                    </button>
+                  )) : <div className="panel-empty">No matching documents found.</div>}
+                </div>
+                <div className="stats-heading">WORKSPACE STATUS</div>
+                <div className="stats-grid"><div className="stat-card"><span>Indexed files</span><strong>{documents.length.toString().padStart(2, "0")}</strong></div><div className="stat-card"><span>Conversation</span><strong>{Math.max(0, messages.filter((m) => m.sender === "user").length)}</strong></div></div>
+                <div className="index-note"><div className="index-note-icon"><CheckCircle2 size={16} /></div><div><strong>Vector search connected</strong><span>MongoDB Atlas · status from your app</span></div></div>
+              </>
+            ) : (
+              <div className="preview-panel-content">
+                {activeSourcePreview ? <>
+                  <div className="preview-document-heading"><FileGlyph name={activeSourcePreview.filename} /><div><strong>{activeSourcePreview.filename}</strong><small>Retrieved source detail</small></div></div>
+                  <div className="preview-label">INDEXED LOCATION</div><div className="preview-location">Page {activeSourcePreview.page || "—"} <span>·</span> Chunk match</div>
+                  <div className="preview-label">RETRIEVED TEXT SNIPPET</div><blockquote className="source-snippet">"{activeSourcePreview.snippet || "No snippet was provided by the backend for this source."}"</blockquote>
+                  <div className="preview-verification"><CheckCircle2 size={15} /> Source metadata returned by your RAG API</div>
+                </> : <div className="panel-empty large"><BookOpen size={24} /><strong>No source selected yet</strong><span>Click a citation beneath an answer to inspect its retrieved text.</span></div>}
+              </div>
+            )}
+            <div className="right-panel-footer"><span className="status-pulse" /> <span>Built around your documents</span><MoreHorizontal size={15} /></div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
+      <AnimatePresence>
+        {activeSourcePreview && (
+          <motion.div className="source-mobile-scrim" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setActiveSourcePreview(null)}>
+            <motion.div className="source-mobile-card" initial={{ y: 30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }} onClick={(e) => e.stopPropagation()}>
+              <div className="source-mobile-heading"><div><span className="eyebrow">SOURCE LINEAGE</span><h3>{activeSourcePreview.filename}</h3></div><button className="icon-button" onClick={() => setActiveSourcePreview(null)}><X size={17} /></button></div>
+              <div className="preview-label">INDEXED LOCATION</div><p className="preview-location">Page {activeSourcePreview.page || "—"} <span>·</span> Chunk match</p>
+              <div className="preview-label">RETRIEVED TEXT SNIPPET</div><blockquote className="source-snippet">"{activeSourcePreview.snippet || "No snippet was provided by the backend for this source."}"</blockquote>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {toast && <motion.div className={`toast toast-${toast.type}`} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}><span className="toast-icon">{toast.type === "error" ? <AlertTriangle size={16} /> : toast.type === "info" ? <Info size={16} /> : <CheckCircle2 size={16} />}</span>{toast.message}</motion.div>}
+      </AnimatePresence>
     </div>
   );
 }
