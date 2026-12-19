@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-const API = "http://localhost:4444";
+const API = import.meta.env.VITE_API_URL || "http://localhost:4444";
 
 export function useRagChat() {
   const [messages, setMessages] = useState(() => {
@@ -93,7 +93,7 @@ export function useRagChat() {
             setMessages((prev) => prev.map((msg) => msg.id === assistantMsgId
               ? { ...msg, text: answer, citations: [...citations], groundedness }
               : msg));
-          } catch (error) {
+          } catch {
             // Ignore incomplete JSON chunks until fully buffered
           }
         }

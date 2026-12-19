@@ -1,7 +1,18 @@
 import { GoogleGenAI } from "@google/genai";
 import 'dotenv/config';
+import logger from '../utils/logger.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GOOGLE_API_KEY });
+
+/**
+ * Sanitize user-controlled input for prompt injection prevention.
+ * Strips control characters and limits length.
+ */
+function sanitizeForPrompt(s, maxLength = 8000) {
+    return String(s)
+        .replace(/[\x00-\x1F\x7F]/g, '') // Remove control characters
+        .slice(0, maxLength);
+}
 
 /**
  * Post-generation groundedness check using LLM-as-Judge.
@@ -9,17 +20,18 @@ const ai = new GoogleGenAI({ apiKey: process.env.GOOGLE_API_KEY });
  * Returns { score: number, grounded: boolean, explanation: string }
  */
 export async function checkGroundedness(answer, contextChunks) {
-    const contextText = contextChunks
-        .map((c, i) => `[Chunk ${i + 1}]: ${typeof c === 'string' ? c : c.snippet || c.pageContent || ''}`)
+    const safeAnswer = sanitizeForPrompt(answer);
+    const safeContext = contextChunks
+        .map((c, i) => `[Chunk ${i + 1}]: ${sanitizeForPrompt(typeof c === 'string' ? c : c.snippet || c.pageContent || '')}`)
         .join('\n\n');
 
     const prompt = `You are a groundedness evaluator. Your job is to determine whether an AI answer is fully supported by the provided context.
 
 CONTEXT CHUNKS:
-${contextText}
+${safeContext}
 
 AI ANSWER:
-${answer}
+${safeAnswer}
 
 Evaluate the answer on a scale of 0.0 to 1.0:
 - 1.0 = Every claim in the answer is directly supported by the context
@@ -42,7 +54,7 @@ Rules:
         const text = response.text.replace(/```json\n?|\n?```/g, '').trim();
         return JSON.parse(text);
     } catch (err) {
-        console.error("Groundedness check failed:", err);
+        logger.error({ err }, 'Groundedness check failed');
         return { score: -1, grounded: false, explanation: "Groundedness check failed" };
     }
 }

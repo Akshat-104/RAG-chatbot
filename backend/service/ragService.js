@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { rerankChunks } from "./reranker.js";
 import getvectorStore from "../db/db.js";
+import logger from "../utils/logger.js";
 
 /**
  * Processes a RAG query: retrieves chunks, re-ranks, builds a citation-aware
@@ -11,14 +12,12 @@ export async function processRAGQuery(userQuery, userId) {
     try {
         const { vectorStore } = await getvectorStore();
 
-        // Stage 1: Broad vector similarity search, scoped to this user with fallback
-        let candidateDocs = await vectorStore.similaritySearch(userQuery, 15, {
+        // Stage 1: Broad vector similarity search, strictly scoped to this user.
+        // The fallback without a userId filter has been removed to prevent cross-user
+        // data leakage (audit finding #8 — data isolation).
+        const candidateDocs = await vectorStore.similaritySearch(userQuery, 15, {
             preFilter: { "metadata.userId": userId }
         });
-
-        if (!candidateDocs || candidateDocs.length === 0) {
-            candidateDocs = await vectorStore.similaritySearch(userQuery, 15);
-        }
 
         if (!candidateDocs || candidateDocs.length === 0) {
             return {
@@ -75,7 +74,7 @@ Answer (remember to cite with [1], [2], etc.):`;
 
         return { prompt, sources, noResults: false };
     } catch (err) {
-        console.error("RAG Query Error:", err);
+        logger.error({ err }, 'RAG Query Error');
         throw err;
     }
 }

@@ -14,7 +14,7 @@ import "katex/dist/katex.min.css";
 import "./App.css";
 import { useRagChat } from "./hooks/useRagChat";
 
-const API = "http://localhost:4444";
+const API = import.meta.env.VITE_API_URL || "http://localhost:4444";
 
 const welcomeMessage = {
   id: "welcome",
@@ -77,7 +77,7 @@ function GroundednessIndicator({ groundedness }) {
 
 export default function App() {
   const [documents, setDocuments] = useState([]);
-  const [userId, setUserId] = useState(() => {
+  const [userId] = useState(() => {
     let id = localStorage.getItem('rag_user_id');
     if (!id) {
       id = crypto.randomUUID();
@@ -87,7 +87,7 @@ export default function App() {
   });
 
   // Pull streaming chat state and handlers from our custom hook
-  const { messages, setMessages, isGenerating, askQuestion, clearChat } = useRagChat();
+  const { messages, isGenerating, askQuestion, clearChat } = useRagChat();
 
   const [inputQuery, setInputQuery] = useState("");
   const [isUploading, setIsUploading] = useState(false);
@@ -103,9 +103,27 @@ export default function App() {
   const chatScrollRef = useRef(null);
   const fileInputRef = useRef(null);
   const toastTimer = useRef(null);
+  const saveTimerRef = useRef(null);
 
+  // Debounced localStorage persistence (1s batch + beforeunload flush)
   useEffect(() => {
-    localStorage.setItem("chat_history", JSON.stringify(messages));
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      localStorage.setItem("chat_history", JSON.stringify(messages));
+    }, 1000);
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [messages]);
+
+  // Flush on page unload
+  useEffect(() => {
+    const flush = () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      localStorage.setItem("chat_history", JSON.stringify(messages));
+    };
+    window.addEventListener("beforeunload", flush);
+    return () => window.removeEventListener("beforeunload", flush);
   }, [messages]);
 
   useEffect(() => {
@@ -115,7 +133,8 @@ export default function App() {
         const response = await fetch(`${API}/api/documents?userId=${userId}`);
         const data = await response.json();
         if (!cancelled && data.success) {
-          setDocuments((data.filenames || []).map((name, index) => ({
+          const filenames = data.filenames || [];
+          setDocuments(filenames.map((name, index) => ({
             id: `${name}-${index}`, name, size: "Indexed", chunks: "Stored in DB"
           })));
         }
@@ -311,7 +330,7 @@ export default function App() {
                         table: ({ ...props }) => <div className="table-scroll"><table className="md-table" {...props} /></div>,
                         th: ({ ...props }) => <th className="md-th" {...props} />,
                         td: ({ ...props }) => <td className="md-td" {...props} />,
-                        code: ({ inline, className, children, ...props }) => inline
+                        code: ({ inline, children, ...props }) => inline
                           ? <code className="md-inline-code" {...props}>{children}</code>
                           : <code className="md-code" {...props}>{children}</code>,
                         // Inline [N] citation badge parser — intercepts text nodes inside <p>

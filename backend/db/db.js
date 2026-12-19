@@ -6,12 +6,19 @@ import { GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
 let cachedClient = null;
 let cachedVectorStore = null;
 
+// Connection pool configuration (tunable via env)
+const MONGO_MAX_POOL_SIZE = parseInt(process.env.MONGO_MAX_POOL_SIZE || '20', 10);
+const MONGO_SERVER_SELECTION_TIMEOUT_MS = parseInt(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS || '5000', 10);
+
 export default async function getvectorStore() {
     if (cachedClient && cachedVectorStore) {
         return { vectorStore: cachedVectorStore, client: cachedClient };
     }
 
-    const client = new MongoClient(process.env.MONGODB_ATLAS_URI);
+    const client = new MongoClient(process.env.MONGODB_ATLAS_URI, {
+        maxPoolSize: MONGO_MAX_POOL_SIZE,
+        serverSelectionTimeoutMS: MONGO_SERVER_SELECTION_TIMEOUT_MS,
+    });
     await client.connect();
 
     const collection = client
