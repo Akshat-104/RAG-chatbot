@@ -2,7 +2,6 @@ import express from 'express';
 import 'dotenv/config';
 import cors from 'cors';
 import { apiLimiter } from './middleware/rateLimit.js';
-import { requireUserId } from './middleware/auth.js';
 import healthRoutes from './routes/health.js';
 import uploadRoutes from './routes/upload.js';
 import documentsRoutes from './routes/documents.js';
@@ -13,7 +12,10 @@ const app = express();
 app.use(express.json());
 
 // ─── CORS: Restrict to allowed origins ───────────────────────────────────────
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173').split(',');
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
 app.use(cors({
     origin: (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin)),
     credentials: true,
@@ -25,10 +27,8 @@ app.use('/api/', apiLimiter);
 // ─── Health Check (no auth required) ─────────────────────────────────────────
 app.use('/', healthRoutes);
 
-// ─── Auth middleware: apply to all /api/ routes ──────────────────────────────
-app.use('/api/', requireUserId);
-
-// ─── API Routes ──────────────────────────────────────────────────────────────
+// ─── API Routes (each router applies requireUserId in the right order) ────────
+// Note: uploadRoutes parses multipart/form-data via multer before checking userId.
 app.use('/api', uploadRoutes);
 app.use('/api', documentsRoutes);
 app.use('/api', askRoutes);

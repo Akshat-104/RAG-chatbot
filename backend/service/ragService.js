@@ -8,15 +8,18 @@ import logger from "../utils/logger.js";
  * prompt. Returns the prompt and source metadata — does NOT call the LLM.
  * The caller (Express route) is responsible for streaming the LLM response.
  */
-export async function processRAGQuery(userQuery, userId) {
+export async function processRAGQuery(userQuery, userId, deps = {}) {
+    const getVectorStoreFn = deps.getVectorStoreFn || getvectorStore;
+    const rerankChunksFn = deps.rerankChunksFn || rerankChunks;
+
     try {
-        const { vectorStore } = await getvectorStore();
+        const { vectorStore } = await getVectorStoreFn();
 
         // Stage 1: Broad vector similarity search, strictly scoped to this user.
-        // The fallback without a userId filter has been removed to prevent cross-user
-        // data leakage (audit finding #8 — data isolation).
+        // @langchain/mongodb spreads Document.metadata onto top-level MongoDB fields,
+        // so userId is stored at top-level `userId` (not `metadata.userId`).
         const candidateDocs = await vectorStore.similaritySearch(userQuery, 15, {
-            preFilter: { "metadata.userId": userId }
+            preFilter: { userId }
         });
 
         if (!candidateDocs || candidateDocs.length === 0) {
@@ -29,7 +32,7 @@ export async function processRAGQuery(userQuery, userId) {
 
         // Stage 2: Cohere cross-encoder re-ranking
         const documentText = candidateDocs.map((doc) => doc.pageContent);
-        const reRankRes = await rerankChunks(documentText, userQuery, candidateDocs);
+        const reRankRes = await rerankChunksFn(documentText, userQuery, candidateDocs);
 
         // Guard: all chunks fell below the relevance threshold
         if (!reRankRes || reRankRes.length === 0) {
@@ -67,7 +70,7 @@ Answer (remember to cite with [1], [2], etc.):`;
         const sources = reRankRes.map((d, index) => ({
             id: index + 1,
             filename: d.metadata?.source || d.metadata?.filename || 'Document.pdf',
-            page: d.metadata?.page || d.metadata?.pageNumber || 'N/A',
+            page: d.metadata?.page ?? d.metadata?.pageNumber ?? 'N/A',
             snippet: d.pageContent,
             relevanceScore: d.relevanceScore,
         }));

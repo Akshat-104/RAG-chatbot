@@ -1,6 +1,8 @@
 /**
- * Authentication middleware: validates userId as UUID.
- * Attaches validated userId to req.userId for downstream handlers.
+ * User ID format validation middleware (NOT authentication).
+ * Validates a client-supplied userId as a UUID and attaches it to req.userId.
+ * Because callers supply their own UUID without cryptographic verification,
+ * this only enforces format & scoping — not identity authentication.
  */
 export function requireUserId(req, res, next) {
     const userId = req.body?.userId || req.query?.userId;

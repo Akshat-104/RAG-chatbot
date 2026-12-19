@@ -1,5 +1,6 @@
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
+import { requireUserId } from '../middleware/auth.js';
 import { processRAGQuery } from '../service/ragService.js';
 import { checkGroundedness } from '../service/guardrails.js';
 import logger from '../utils/logger.js';
@@ -7,14 +8,23 @@ import logger from '../utils/logger.js';
 const router = express.Router();
 const ai = new GoogleGenAI({ apiKey: process.env.GOOGLE_API_KEY });
 
+// Validate UUID on all ask endpoints
+router.use(requireUserId);
+
 /**
  * POST /api/ask - Question answering with SSE streaming
  */
 router.post('/ask', async (req, res) => {
-    const { question, userId } = req.body;
+    const { question } = req.body;
+    const userId = req.userId;
+
+    if (!question || typeof question !== 'string' || !question.trim()) {
+        return res.status(400).json({ error: 'question is required.' });
+    }
+
     try {
         // Retrieve + re-rank (returns prompt + sources, no LLM call)
-        const ragResult = await processRAGQuery(question, userId);
+        const ragResult = await processRAGQuery(question.trim(), userId);
 
         // Set SSE headers
         res.setHeader('Content-Type', 'text/event-stream');
@@ -41,7 +51,7 @@ router.post('/ask', async (req, res) => {
 
         // SINGLE streaming LLM call with the full RAG context prompt
         const responseStream = await ai.models.generateContentStream({
-            model: "gemini-2.5-flash",
+            model: "gemini-3.5-flash-lite",
             contents: ragResult.prompt,
         });
 
@@ -76,10 +86,10 @@ router.post('/ask', async (req, res) => {
             if (error.status === 503) {
                 return res.status(503).json({ error: 'Model is experiencing high demand. Please try again in a moment.' });
             }
-            return res.status(500).json({ error: error.message || 'Internal Server Error' });
+            return res.status(500).json({ error: 'Internal Server Error' });
         } else {
             // Send error as structured SSE event so frontend can parse consistently
-            res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Stream interrupted. Please try again.' })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'error', error: 'Stream interrupted. Please try again.' })}\n\n`);
             res.write('data: [DONE]\n\n');
             res.end();
         }
