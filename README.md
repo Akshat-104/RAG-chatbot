@@ -40,14 +40,17 @@ DocMind AI lets users build a browser-scoped document library and ask natural-la
 
 ## Screenshots
 
-No screenshot files are currently checked into the repository. Once captured, save them under `docs/screenshots/` and replace the placeholders below:
+### Desktop Workspace
 
-| View | Preview |
-|---|---|
-| Desktop Workspace (3-pane chat, citations, groundedness badge) | _Placeholder: `docs/screenshots/desktop-workspace.png`_ |
-| Source Preview & Inline Citation Drawer | _Placeholder: `docs/screenshots/source-preview.png`_ |
-| Document Upload & Library Sidebar | _Placeholder: `docs/screenshots/document-upload.png`_ |
-| Mobile Responsive Layout | _Placeholder: `docs/screenshots/mobile-view.png`_ |
+![DocMind AI desktop workspace showing document upload sidebar, indexed source list, citation-backed answer, and groundedness score](docs/screenshots/desktop-workspace.png)
+
+*Main workspace with the document upload sidebar, indexed source library, inline clickable citations (`[1]`), retrieved source chips, and post-generation groundedness verification (`Grounded · 100%`).*
+
+### Source Preview & Citation Panel
+
+![DocMind AI source preview panel displaying the matched PDF page and retrieved text snippet alongside the chat](docs/screenshots/source-preview.png)
+
+*Expanded three-pane view showing the Source Preview panel with the exact document filename, matched page (`Page 9`), and retrieved chunk snippet backing the generated answer.*
 
 ---
 
@@ -123,7 +126,8 @@ RAG-Chatbot/
 ├── docs/
 │   ├── API.md                      # Endpoint specs, curl examples & SSE protocol
 │   ├── ARCHITECTURE.md             # System & RAG pipeline deep dive
-│   └── MONGODB_SETUP.md            # Atlas cluster & vector_index setup guide
+│   ├── MONGODB_SETUP.md            # Atlas cluster & vector_index setup guide
+│   └── screenshots/                # Application screenshots for README
 ├── backend/
 │   ├── .env.example                # Backend environment variable template
 │   ├── .gitignore
